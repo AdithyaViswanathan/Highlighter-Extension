@@ -13,7 +13,9 @@ async function load() {
 
   const data = await chrome.storage.local.get([tab.url]);
   const raw = data[tab.url] || [];
-  const highlights = raw.map(h => (typeof h === "string" ? { id: null, text: h, legacy: true } : h));
+  const highlights = raw.map(h => (typeof h === "string"
+    ? { id: null, text: h, color: "#ffeb3b", note: "", legacy: true }
+    : { color: "#ffeb3b", note: "", ...h }));
 
   if (highlights.length === 0) {
     counter.textContent = "";
@@ -26,10 +28,35 @@ async function load() {
 
   for (const h of highlights) {
     const li = document.createElement("li");
+
+    const main = document.createElement("div");
+    main.className = "main";
+
     const text = document.createElement("span");
     text.className = "text";
     text.textContent = h.text;
     text.title = h.text;
+    text.style.backgroundColor = h.color;
+    main.appendChild(text);
+
+    if (h.note) {
+      const noteToggle = document.createElement("button");
+      noteToggle.className = "note-toggle";
+      noteToggle.textContent = "📝";
+      noteToggle.title = "Show note";
+      const noteBox = document.createElement("div");
+      noteBox.className = "note-box";
+      noteBox.textContent = h.note;
+      noteBox.hidden = true;
+      noteToggle.addEventListener("click", () => {
+        noteBox.hidden = !noteBox.hidden;
+      });
+      main.appendChild(noteToggle);
+      li.appendChild(main);
+      li.appendChild(noteBox);
+    } else {
+      li.appendChild(main);
+    }
 
     const remove = document.createElement("button");
     remove.className = "remove";
@@ -49,9 +76,8 @@ async function load() {
       }
       load();
     });
+    main.appendChild(remove);
 
-    li.appendChild(text);
-    li.appendChild(remove);
     list.appendChild(li);
   }
 }

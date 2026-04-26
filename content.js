@@ -4,27 +4,69 @@
 
   const STORAGE_KEY = location.href;
   const HIGHLIGHT_CLASS = "smart-highlight";
-  const FLOAT_BTN_CLASS = "smart-highlight-floating-btn";
-  const REMOVE_BTN_CLASS = "smart-highlight-remove-btn";
+  const SEL_BAR_CLASS = "smart-highlight-sel-bar";
+  const POPOVER_CLASS = "smart-highlight-popover";
   const CONTEXT_LEN = 40;
+  const COLORS = ["#fff59d", "#c8e6c9", "#ffcdd2", "#bbdefb", "#ffe0b2"];
+  const DEFAULT_COLOR = COLORS[0];
+
+  let highlightCache = [];
+  let contextValid = true;
+
+  function chromeAlive() {
+    if (!contextValid) return false;
+    try {
+      if (!chrome.runtime || !chrome.runtime.id) {
+        contextValid = false;
+        return false;
+      }
+      return true;
+    } catch {
+      contextValid = false;
+      return false;
+    }
+  }
 
   // ---------- Storage ----------
   function getHighlights() {
-    return chrome.storage.local.get([STORAGE_KEY]).then(r => r[STORAGE_KEY] || []);
+    if (!chromeAlive()) return Promise.resolve(highlightCache);
+    try {
+      return chrome.storage.local.get([STORAGE_KEY])
+        .then(r => r[STORAGE_KEY] || [])
+        .catch(() => { contextValid = false; return highlightCache; });
+    } catch {
+      contextValid = false;
+      return Promise.resolve(highlightCache);
+    }
   }
   function setHighlights(list) {
-    return chrome.storage.local.set({ [STORAGE_KEY]: list });
+    highlightCache = list;
+    if (!chromeAlive()) return Promise.resolve();
+    try {
+      return chrome.storage.local.set({ [STORAGE_KEY]: list })
+        .catch(() => { contextValid = false; });
+    } catch {
+      contextValid = false;
+      return Promise.resolve();
+    }
+  }
+  async function refreshCache() {
+    highlightCache = await getHighlights();
+    return highlightCache;
+  }
+  function findHighlight(id) {
+    return highlightCache.find(h => h.id === id);
   }
   function makeId() {
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   }
 
-  // ---------- Text index over the page ----------
+  // ---------- Text index ----------
   function isSkippableParent(el) {
     if (!el) return true;
     const tag = el.nodeName;
     if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEXTAREA") return true;
-    if (el.closest && el.closest(`.${FLOAT_BTN_CLASS}, .${REMOVE_BTN_CLASS}`)) return true;
+    if (el.closest && el.closest(`.${SEL_BAR_CLASS}, .${POPOVER_CLASS}`)) return true;
     return false;
   }
 
@@ -59,15 +101,14 @@
     return null;
   }
 
-  // ---------- Wrap a range as a highlight ----------
-  function wrapRange(range, id) {
+  // ---------- Wrap ----------
+  function wrapRange(range, id, color) {
     const startContainer = range.startContainer;
     const endContainer = range.endContainer;
     const startOffset = range.startOffset;
     const endOffset = range.endOffset;
     const root = range.commonAncestorContainer;
 
-    // Collect intersecting text nodes BEFORE we mutate the DOM.
     const walker = document.createTreeWalker(
       root.nodeType === Node.TEXT_NODE ? root.parentNode : root,
       NodeFilter.SHOW_TEXT,
@@ -99,6 +140,7 @@
       const span = document.createElement("span");
       span.className = HIGHLIGHT_CLASS;
       span.dataset.highlightId = id;
+      span.style.backgroundColor = color;
       target.parentNode.insertBefore(span, target);
       span.appendChild(target);
       spans.push(span);
@@ -141,19 +183,20 @@
       const range = document.createRange();
       range.setStart(a.node, a.offset);
       range.setEnd(b.node, b.offset);
-      wrapRange(range, h.id);
+      const spans = wrapRange(range, h.id, h.color || DEFAULT_COLOR);
+      if (h.note) spans.forEach(s => s.title = h.note);
     } catch (e) {
       console.warn("[Smart Highlighter] restore failed", h, e);
     }
   }
 
   async function restoreAll() {
-    const list = await getHighlights();
-    for (const h of list) restoreOne(h);
+    await refreshCache();
+    for (const h of highlightCache) restoreOne(h);
   }
 
-  // ---------- Create highlight from current selection ----------
-  async function highlightSelection() {
+  // ---------- Mutations ----------
+  async function highlightSelection(color = DEFAULT_COLOR) {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
     const range = sel.getRangeAt(0).cloneRange();
@@ -183,7 +226,7 @@
 
     const id = makeId();
     try {
-      wrapRange(range, id);
+      wrapRange(range, id, color);
     } catch (e) {
       console.warn("[Smart Highlighter] wrap failed", e);
       return;
@@ -196,13 +239,13 @@
       text,
       contextBefore,
       contextAfter,
-      color: "#ffeb3b",
+      color,
+      note: "",
       createdAt: Date.now()
     });
     await setHighlights(list);
   }
 
-  // ---------- Remove ----------
   async function removeHighlight(id) {
     const spans = document.querySelectorAll(`[data-highlight-id="${CSS.escape(id)}"]`);
     spans.forEach(span => {
@@ -215,159 +258,426 @@
     await setHighlights(list.filter(h => h.id !== id));
   }
 
-  // ---------- Floating "Highlight" button ----------
-  let floatBtn = null;
-  function ensureFloatBtn() {
-    if (floatBtn) return floatBtn;
-    floatBtn = document.createElement("button");
-    floatBtn.className = FLOAT_BTN_CLASS;
-    floatBtn.type = "button";
-    floatBtn.textContent = "🖍 Highlight";
-    floatBtn.addEventListener("mousedown", e => e.preventDefault());
-    floatBtn.addEventListener("click", e => {
-      e.stopPropagation();
-      highlightSelection();
-      hideFloatBtn();
+  async function recolorHighlight(id, color) {
+    document.querySelectorAll(`[data-highlight-id="${CSS.escape(id)}"]`)
+      .forEach(s => s.style.backgroundColor = color);
+    const list = await getHighlights();
+    await setHighlights(list.map(h => h.id === id ? { ...h, color } : h));
+  }
+
+  async function setNote(id, note) {
+    const list = await getHighlights();
+    await setHighlights(list.map(h => h.id === id ? { ...h, note } : h));
+    document.querySelectorAll(`[data-highlight-id="${CSS.escape(id)}"]`)
+      .forEach(s => { if (note) s.title = note; else s.removeAttribute("title"); });
+  }
+
+  // ---------- Shared UI helpers ----------
+  function makeSwatch(color, onPick, selected = false) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "smart-highlight-swatch" + (selected ? " smart-highlight-swatch-selected" : "");
+    b.style.background = color;
+    b.title = color;
+    b.addEventListener("mousedown", e => e.preventDefault());
+    b.addEventListener("click", e => { e.stopPropagation(); onPick(color); });
+    return b;
+  }
+
+  function makeCustomPicker(onPick) {
+    const wrap = document.createElement("label");
+    wrap.className = "smart-highlight-swatch smart-highlight-swatch-custom";
+    wrap.title = "Custom color";
+    wrap.textContent = "🎨";
+    const input = document.createElement("input");
+    input.type = "color";
+    input.className = "smart-highlight-color-input";
+    input.addEventListener("change", e => onPick(e.target.value));
+    input.addEventListener("mousedown", e => e.stopPropagation());
+    wrap.appendChild(input);
+    wrap.addEventListener("mousedown", e => e.preventDefault());
+    return wrap;
+  }
+
+  // ---------- Selection toolbar ----------
+  let selBar = null;
+  function ensureSelBar() {
+    if (selBar) return selBar;
+    selBar = document.createElement("div");
+    selBar.className = `smart-highlight-bar ${SEL_BAR_CLASS}`;
+    selBar.addEventListener("mousedown", e => {
+      if (e.target.tagName !== "INPUT") e.preventDefault();
     });
-    document.body.appendChild(floatBtn);
-    return floatBtn;
+    for (const c of COLORS) {
+      selBar.appendChild(makeSwatch(c, color => { highlightSelection(color); hideSelBar(); }));
+    }
+    selBar.appendChild(makeCustomPicker(color => { highlightSelection(color); hideSelBar(); }));
+    document.body.appendChild(selBar);
+    return selBar;
   }
-  function hideFloatBtn() {
-    if (floatBtn) floatBtn.style.display = "none";
+  function hideSelBar() {
+    if (selBar) selBar.style.display = "none";
   }
-  function showFloatBtnNearSelection() {
+  function showSelBarNearSelection() {
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return hideFloatBtn();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return hideSelBar();
     const text = sel.toString();
-    if (!text.trim()) return hideFloatBtn();
+    if (!text.trim()) return hideSelBar();
+    if (popover && popover.contains(sel.anchorNode)) return; // selecting within editor
     const range = sel.getRangeAt(0);
     const rect = range.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) return hideFloatBtn();
-    const btn = ensureFloatBtn();
-    btn.style.display = "block";
-    const top = window.scrollY + rect.top - 36;
+    if (rect.width === 0 && rect.height === 0) return hideSelBar();
+    const bar = ensureSelBar();
+    bar.style.display = "flex";
+    const top = window.scrollY + rect.top - 40;
     const left = window.scrollX + rect.left;
-    btn.style.top = Math.max(0, top) + "px";
-    btn.style.left = Math.max(0, left) + "px";
+    bar.style.top = Math.max(window.scrollY + 4, top) + "px";
+    bar.style.left = Math.max(window.scrollX + 4, left) + "px";
   }
 
-  document.addEventListener("mouseup", () => setTimeout(showFloatBtnNearSelection, 0));
+  document.addEventListener("mouseup", () => setTimeout(showSelBarNearSelection, 0));
   document.addEventListener("selectionchange", () => {
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed) hideFloatBtn();
+    if (!sel || sel.isCollapsed) hideSelBar();
   });
   document.addEventListener("mousedown", e => {
-    if (floatBtn && (e.target === floatBtn || floatBtn.contains(e.target))) return;
-    hideFloatBtn();
+    if (selBar && (e.target === selBar || selBar.contains(e.target))) return;
+    if (popover && (e.target === popover || popover.contains(e.target))) return;
+    hideSelBar();
   });
-  window.addEventListener("scroll", hideFloatBtn, { passive: true });
+  window.addEventListener("scroll", hideSelBar, { passive: true });
 
-  // ---------- Hover-over-highlight "Remove" button ----------
-  let removeBtn = null;
-  let hoverTarget = null;
-  let hideTimer = null;
+  // ---------- Hover popover ----------
+  let popover = null;
+  let popoverTarget = null;
+  let popoverHideTimer = null;
+  let noteEditing = false;
 
-  function ensureRemoveBtn() {
-    if (removeBtn) return removeBtn;
-    removeBtn = document.createElement("button");
-    removeBtn.className = REMOVE_BTN_CLASS;
-    removeBtn.type = "button";
-    removeBtn.textContent = "✕ Remove";
-    removeBtn.addEventListener("mouseenter", () => clearTimeout(hideTimer));
-    removeBtn.addEventListener("mouseleave", scheduleHideRemove);
-    removeBtn.addEventListener("mousedown", e => e.preventDefault());
-    removeBtn.addEventListener("click", e => {
-      e.stopPropagation();
-      if (hoverTarget) {
-        const id = hoverTarget.dataset.highlightId;
-        if (id) removeHighlight(id);
-      }
-      hideRemoveBtn();
+  function ensurePopover() {
+    if (popover) return popover;
+    popover = document.createElement("div");
+    popover.className = POPOVER_CLASS;
+    popover.addEventListener("mouseenter", () => clearTimeout(popoverHideTimer));
+    popover.addEventListener("mouseleave", schedulePopoverHide);
+    document.body.appendChild(popover);
+    return popover;
+  }
+
+  function renderPopover(span) {
+    const id = span.dataset.highlightId;
+    const h = findHighlight(id);
+    if (!h) return;
+    const pop = ensurePopover();
+    pop.innerHTML = "";
+    noteEditing = false;
+
+    if (h.note) {
+      const noteEl = document.createElement("div");
+      noteEl.className = "smart-highlight-note";
+      noteEl.textContent = h.note;
+      noteEl.title = "Click to edit";
+      noteEl.addEventListener("click", e => { e.stopPropagation(); openNoteEditor(id); });
+      pop.appendChild(noteEl);
+    }
+
+    const bar = document.createElement("div");
+    bar.className = "smart-highlight-bar";
+    bar.addEventListener("mousedown", e => {
+      if (e.target.tagName !== "INPUT") e.preventDefault();
     });
-    document.body.appendChild(removeBtn);
-    return removeBtn;
+    for (const c of COLORS) {
+      bar.appendChild(makeSwatch(c, color => recolorHighlight(id, color), c === h.color));
+    }
+    bar.appendChild(makeCustomPicker(color => recolorHighlight(id, color)));
+
+    const noteBtn = document.createElement("button");
+    noteBtn.type = "button";
+    noteBtn.className = "smart-highlight-action";
+    noteBtn.textContent = h.note ? "📝" : "📝+";
+    noteBtn.title = h.note ? "Edit note" : "Add note";
+    noteBtn.addEventListener("mousedown", e => e.preventDefault());
+    noteBtn.addEventListener("click", e => { e.stopPropagation(); openNoteEditor(id); });
+    bar.appendChild(noteBtn);
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "smart-highlight-action smart-highlight-action-danger";
+    rm.textContent = "✕";
+    rm.title = "Remove highlight";
+    rm.addEventListener("mousedown", e => e.preventDefault());
+    rm.addEventListener("click", e => {
+      e.stopPropagation();
+      removeHighlight(id);
+      hidePopover();
+    });
+    bar.appendChild(rm);
+
+    pop.appendChild(bar);
+
+    popoverTarget = span;
+    pop.style.display = "block";
+    pop.style.visibility = "hidden";
+    requestAnimationFrame(() => {
+      positionPopover(pop, span);
+      pop.style.visibility = "visible";
+    });
   }
-  function hideRemoveBtn() {
-    if (removeBtn) removeBtn.style.display = "none";
-    hoverTarget = null;
+
+  function openNoteEditor(id) {
+    const h = findHighlight(id);
+    if (!h) return;
+    const pop = ensurePopover();
+    noteEditing = true;
+    const oldNote = pop.querySelector(".smart-highlight-note");
+    if (oldNote) oldNote.remove();
+
+    const ta = document.createElement("textarea");
+    ta.className = "smart-highlight-note-editor";
+    ta.value = h.note || "";
+    ta.placeholder = "Add a note… (Ctrl+Enter to save, Esc to cancel)";
+    ta.rows = 3;
+    pop.insertBefore(ta, pop.firstChild);
+    setTimeout(() => { ta.focus(); ta.select(); }, 0);
+
+    let resolved = false;
+    const finish = async (save) => {
+      if (resolved) return;
+      resolved = true;
+      noteEditing = false;
+      if (save) {
+        await setNote(id, ta.value.trim());
+      }
+      if (popoverTarget) renderPopover(popoverTarget);
+    };
+    ta.addEventListener("blur", () => finish(true));
+    ta.addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finish(false);
+      } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        finish(true);
+      }
+    });
+    ta.addEventListener("mousedown", e => e.stopPropagation());
+    requestAnimationFrame(() => positionPopover(pop, popoverTarget));
   }
-  function scheduleHideRemove() {
-    clearTimeout(hideTimer);
-    hideTimer = setTimeout(hideRemoveBtn, 250);
-  }
-  function showRemoveBtnFor(span) {
-    hoverTarget = span;
-    const btn = ensureRemoveBtn();
+
+  function positionPopover(pop, span) {
+    if (!span) return;
     const rect = span.getBoundingClientRect();
-    btn.style.display = "block";
-    const top = window.scrollY + rect.top - 32;
-    const left = window.scrollX + rect.left;
-    btn.style.top = Math.max(0, top) + "px";
-    btn.style.left = Math.max(0, left) + "px";
+    const popRect = pop.getBoundingClientRect();
+    const vw = document.documentElement.clientWidth;
+    let top = window.scrollY + rect.top - popRect.height - 8;
+    if (top < window.scrollY + 4) top = window.scrollY + rect.bottom + 8;
+    let left = window.scrollX + rect.left;
+    const maxLeft = window.scrollX + vw - popRect.width - 8;
+    if (left > maxLeft) left = maxLeft;
+    if (left < window.scrollX + 4) left = window.scrollX + 4;
+    pop.style.top = top + "px";
+    pop.style.left = left + "px";
+  }
+
+  function hidePopover() {
+    if (noteEditing) return;
+    if (popover) popover.style.display = "none";
+    popoverTarget = null;
+  }
+  function schedulePopoverHide() {
+    clearTimeout(popoverHideTimer);
+    popoverHideTimer = setTimeout(hidePopover, 250);
   }
 
   document.addEventListener("mouseover", e => {
     const t = e.target;
     if (t && t.classList && t.classList.contains(HIGHLIGHT_CLASS)) {
-      clearTimeout(hideTimer);
-      showRemoveBtnFor(t);
+      clearTimeout(popoverHideTimer);
+      if (popoverTarget !== t) renderPopover(t);
     }
   });
   document.addEventListener("mouseout", e => {
     const t = e.target;
     if (t && t.classList && t.classList.contains(HIGHLIGHT_CLASS)) {
-      scheduleHideRemove();
+      schedulePopoverHide();
     }
   });
-  window.addEventListener("scroll", hideRemoveBtn, { passive: true });
+  window.addEventListener("scroll", () => { if (!noteEditing) hidePopover(); }, { passive: true });
 
   // ---------- Styles ----------
   const style = document.createElement("style");
   style.textContent = `
     .${HIGHLIGHT_CLASS} {
-      background-color: #ffeb3b;
+      background-color: ${DEFAULT_COLOR};
+      color: #1a1a1a !important;
       border-radius: 2px;
       padding: 0 1px;
       box-decoration-break: clone;
       -webkit-box-decoration-break: clone;
       cursor: pointer;
     }
-    .${FLOAT_BTN_CLASS},
-    .${REMOVE_BTN_CLASS} {
+    .smart-highlight-bar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 6px;
+      border-radius: 6px;
+      background: #ffffff !important;
+      color: #222 !important;
+      border: 1px solid #d0d0d0;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.18);
+      font: 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    .${SEL_BAR_CLASS} {
       position: absolute;
       z-index: 2147483647;
-      font: 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      padding: 4px 8px;
-      border-radius: 4px;
-      border: 1px solid #d0d0d0;
-      background: #ffffff;
-      color: #222;
-      box-shadow: 0 2px 6px rgba(0,0,0,0.15);
-      cursor: pointer;
       display: none;
-      user-select: none;
     }
-    .${FLOAT_BTN_CLASS}:hover,
-    .${REMOVE_BTN_CLASS}:hover { background: #f5f5f5; }
+    .smart-highlight-swatch {
+      position: relative;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(0,0,0,0.15);
+      padding: 0;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      line-height: 1;
+      background-clip: padding-box;
+    }
+    .smart-highlight-swatch:hover {
+      transform: scale(1.12);
+    }
+    .smart-highlight-swatch-selected {
+      border-color: #222;
+      box-shadow: 0 0 0 1px #fff inset;
+    }
+    .smart-highlight-swatch-custom {
+      background: linear-gradient(135deg, #ff8a80 0%, #ffeb3b 35%, #aed581 65%, #80d8ff 100%) !important;
+      color: #fff;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.4);
+      cursor: pointer;
+      overflow: hidden;
+    }
+    .smart-highlight-color-input {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      opacity: 0;
+      cursor: pointer;
+      padding: 0;
+      border: 0;
+    }
+    .smart-highlight-action {
+      background: transparent !important;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      padding: 2px 6px;
+      cursor: pointer;
+      font-size: 13px;
+      line-height: 1;
+      color: #222 !important;
+    }
+    .smart-highlight-action:hover {
+      background: #f0f0f0 !important;
+      border-color: #d0d0d0;
+    }
+    .smart-highlight-action-danger:hover {
+      background: #fdecea !important;
+      border-color: #f5c2bd;
+      color: #c00 !important;
+    }
+    .${POPOVER_CLASS} {
+      position: absolute;
+      z-index: 2147483647;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      border-radius: 8px;
+      background: #ffffff !important;
+      color: #222 !important;
+      border: 1px solid #d0d0d0;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.18);
+      font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      max-width: 320px;
+    }
+    .${POPOVER_CLASS} .smart-highlight-bar {
+      box-shadow: none;
+      border: none;
+      padding: 0;
+      background: transparent !important;
+    }
+    .smart-highlight-note {
+      max-width: 300px;
+      max-height: 140px;
+      overflow-y: auto;
+      padding: 6px 8px;
+      background: #fffbe6 !important;
+      color: #1a1a1a !important;
+      border: 1px solid #f3e6a1;
+      border-radius: 4px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      cursor: text;
+    }
+    .smart-highlight-note-editor {
+      width: 280px;
+      min-height: 60px;
+      max-height: 200px;
+      padding: 6px 8px;
+      border: 1px solid #c0c0c0;
+      border-radius: 4px;
+      font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+      background: #ffffff !important;
+      color: #1a1a1a !important;
+      caret-color: #1a1a1a !important;
+      resize: vertical;
+      box-sizing: border-box;
+      outline: none;
+    }
+    .smart-highlight-note-editor::placeholder {
+      color: #888 !important;
+      opacity: 1;
+    }
+    .smart-highlight-note-editor:focus {
+      border-color: #4c8bf5;
+      box-shadow: 0 0 0 2px rgba(76,139,245,0.2);
+    }
   `;
   (document.head || document.documentElement).appendChild(style);
 
-  // ---------- Messages from background / popup ----------
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // ---------- Messages ----------
+  try {
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || !msg.type) return;
     if (msg.type === "HIGHLIGHT_SELECTION") {
-      highlightSelection().then(() => sendResponse?.({ ok: true }));
+      highlightSelection(DEFAULT_COLOR).then(() => sendResponse?.({ ok: true }));
       return true;
     }
     if (msg.type === "REMOVE_HIGHLIGHT") {
       removeHighlight(msg.id).then(() => sendResponse?.({ ok: true }));
       return true;
     }
+    if (msg.type === "SET_NOTE") {
+      setNote(msg.id, msg.note || "").then(() => sendResponse?.({ ok: true }));
+      return true;
+    }
+    if (msg.type === "RECOLOR_HIGHLIGHT") {
+      recolorHighlight(msg.id, msg.color).then(() => sendResponse?.({ ok: true }));
+      return true;
+    }
     if (msg.type === "GET_HIGHLIGHTS") {
       getHighlights().then(list => sendResponse?.(list));
       return true;
     }
-  });
+    });
+  } catch {
+    contextValid = false;
+  }
 
   // ---------- Boot ----------
   restoreAll();
