@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Smart Highlighter",
+  "version": "1.0",
+  "description": "Highlight and persist text across visits.",
+  "permissions": ["storage", "scripting", "activeTab", "contextMenus", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
